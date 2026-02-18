@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -9,12 +10,27 @@ import (
 	"github.com/arka-bhat/streamrank/event-processor/internal/config"
 	"github.com/arka-bhat/streamrank/event-processor/internal/kafka"
 	"github.com/arka-bhat/streamrank/event-processor/internal/processor"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 func main() {
 	log.Println("Starting Event Processor Service...")
 	// Load configuration
 	cfg := config.LoadConfig()
+
+	// Start metrics server
+	go func() {
+		http.Handle("/metrics", promhttp.Handler())
+		http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("OK"))
+		})
+		log.Println("Metrics server listening on :8081")
+		if err := http.ListenAndServe(":8081", nil); err != nil {
+			log.Fatalf("Failed to start metrics server: %v", err)
+		}
+	}()
+
 	// Create enricher
 	enricher := processor.NewEnricher()
 	// Create Kafka producer
@@ -46,6 +62,7 @@ func main() {
 	log.Println("Event Processor started successfully")
 	log.Printf("Consuming from topic: %s", cfg.InputTopic)
 	log.Printf("Worker pool size: %d", cfg.NumWorkers)
+	log.Println("Metrics available at http://localhost:8081/metrics")
 
 	// Wait for interrupt signal (Ctrl+C)
 	quit := make(chan os.Signal, 1)
@@ -53,13 +70,5 @@ func main() {
 	<-quit
 
 	log.Println("Shutting down Event Processor...")
-
-	// Consumer.Close() is called via defer
-	// It will:
-	// 1. Cancel context
-	// 2. Close channels
-	// 3. Wait for all goroutines
-	// 4. Close Kafka connections
-
 	log.Println("Event Processor stopped")
 }

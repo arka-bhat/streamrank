@@ -10,6 +10,7 @@ import (
 
 	"github.com/IBM/sarama"
 	"github.com/arka-bhat/streamrank/event-processor/internal/config"
+	"github.com/arka-bhat/streamrank/event-processor/internal/metrics"
 	"github.com/arka-bhat/streamrank/event-processor/internal/model"
 	"github.com/arka-bhat/streamrank/event-processor/internal/processor"
 	"github.com/google/uuid"
@@ -100,36 +101,40 @@ func (c *Consumer) Cleanup(session sarama.ConsumerGroupSession) error {
 // ConsumeClaim is called by Sarama to process messages
 // This function receives messages from Kafka and sends them to the worker pool
 func (c *Consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
-	for{
-		select{
-		case message := <- claim.Messages():
-			log.Printf("Raw message received from Kafka") 
+	log.Printf("ConsumeClaim started for topic=%s partition=%d", claim.Topic(), claim.Partition())
+	
+	for {
+		select {
+		case message := <-claim.Messages():
 			if message == nil {
-				log.Println("Received nil message, returning")
 				return nil
 			}
+
+			// Increment consumed counter
+			metrics.EventsConsumed.WithLabelValues(claim.Topic()).Inc()
 
 			var event model.RaceEvent
 			if err := json.Unmarshal(message.Value, &event); err != nil {
 				log.Printf("Failed to unmarshal message: %v", err)
+				metrics.EventsFailed.WithLabelValues("unknown", "unmarshal_error").Inc()
 				session.MarkMessage(message, "")
 				continue
 			}
 
-			log.Printf("Received event: %s (type=%s, driver=%s)", event.EventID, event.EventType, event.DriverID)
+			log.Printf("Received event: %s (type=%s, driver=%s)", 
+				event.EventID, event.EventType, event.DriverID)
 			
-			// Send to worker pool with cancellation check
-            select {
-            case c.eventChannel <- &event: // Event successfully queued
-				log.Printf("Sent event to channel")
-            case <-c.ctx.Done():
-                return nil  // Stop if context cancelled
-            }
+			select {
+			case c.eventChannel <- &event:
+				// Update queue size metric
+				metrics.WorkerQueueSize.Set(float64(len(c.eventChannel)))
+			case <-c.ctx.Done():
+				return nil
+			}
 
-            // Mark message as processed (commit to Kafka)
-            session.MarkMessage(message, "")
+			session.MarkMessage(message, "")
 
-		case <- c.ctx.Done():
+		case <-c.ctx.Done():
 			return nil
 		}
 	}
@@ -138,33 +143,48 @@ func (c *Consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim saram
 // worker reads events from eventCh, enriches them, and sends results to resultCh
 // This is the FAN-OUT part - multiple workers process in parallel!
 func (c *Consumer) worker(id int) {
-	log.Printf("Worked %d started", id)
 	defer c.wg.Done()
-
-
+	log.Printf("Worker %d started", id)
 	for {
 		select {
-		case event, ok := <- c.eventChannel:
-			if !ok{
-				log.Println("Worker stopped (channel closed)")
+		case event, ok := <-c.eventChannel:
+			if !ok {
+				log.Printf("Worker %d stopped (channel closed)", id)
 				return
 			}
+			
 			log.Printf("Worker %d processing event %s", id, event.EventID)
+			
+			// Track enrichment duration
+			start := time.Now()
 			enrichedEvent, err := c.enricher.EnrichEvent(event)
+			duration := time.Since(start).Seconds()
+			
+			metrics.EnrichmentDuration.WithLabelValues(string(event.EventType)).Observe(duration)
+
+			if err != nil {
+				metrics.EventsFailed.WithLabelValues(string(event.EventType), "enrichment_error").Inc()
+			} else {
+				metrics.EventsProcessed.WithLabelValues(string(event.EventType)).Inc()
+			}
+			
 			processedResult := &processor.ProcessResult{
 				Original: event,
 				Enriched: enrichedEvent,
-				Error: err,
+				Error:    err,
 			}
 
-			select{
+			select {
 			case c.resultChannel <- processedResult:
-				//added to channel
-			case <- c.ctx.Done():
+				// Update queue size metric
+				metrics.ResultQueueSize.Set(float64(len(c.resultChannel)))
+			case <-c.ctx.Done():
+				log.Printf("Worker %d stopped (context cancelled)", id)
 				return
 			}
-		case <- c.ctx.Done():
-			log.Printf("Worker %d stopped", id)
+
+		case <-c.ctx.Done():
+			log.Printf("Worker %d stopped (context cancelled)", id)
 			return
 		}
 	}
@@ -172,6 +192,7 @@ func (c *Consumer) worker(id int) {
 
 // publisher reads from resultCh and publishes to Kafka topics
 // This is the FAN-IN part - collects results from all workers!
+
 func (c *Consumer) publisher() {
 	defer c.wg.Done()
 	log.Printf("Publisher started")
@@ -187,14 +208,12 @@ func (c *Consumer) publisher() {
 			if result.Error != nil {
 				log.Printf("Failed to enrich event %s: %v", 
 					result.Original.EventID, result.Error)
-				// TODO: Send to dead-letter queue
+				continue
 			}
 
-			// Route the enriched event
 			if err := c.routeEnrichedEvent(result.Enriched); err != nil {
 				log.Printf("Failed to route event %s: %v", 
 					result.Enriched.EventID, err)
-				// Event failed to publish - could retry or send to DLQ
 			}
 
 		case <-c.ctx.Done():
@@ -210,12 +229,14 @@ func (c *Consumer) routeEnrichedEvent(enriched *model.EnrichedEvent) error {
 	if err := c.producer.SendMessage(c.topics.Validated, enriched.RaceID, enriched); err != nil {
 		return fmt.Errorf("failed to publish to validated topic: %w", err)
 	}
+	metrics.EventsPublished.WithLabelValues(c.topics.Validated).Inc()
 
 	// 2. If lap_complete, also publish to lap_complete_events
 	if enriched.EventType == model.EventTypeLapComplete {
 		if err := c.producer.SendMessage(c.topics.LapComplete, enriched.RaceID, enriched); err != nil {
 			return fmt.Errorf("failed to publish to lap_complete topic: %w", err)
 		}
+		metrics.EventsPublished.WithLabelValues(c.topics.LapComplete).Inc()
 	}
 
 	// 3. If position_change, publish to significant_moments
@@ -223,6 +244,7 @@ func (c *Consumer) routeEnrichedEvent(enriched *model.EnrichedEvent) error {
 		if err := c.producer.SendMessage(c.topics.SignificantMoments, enriched.RaceID, enriched); err != nil {
 			return fmt.Errorf("failed to publish to significant_moments topic: %w", err)
 		}
+		metrics.EventsPublished.WithLabelValues(c.topics.SignificantMoments).Inc()
 	}
 
 	// 4. If fastest lap, create alert and publish
@@ -240,6 +262,8 @@ func (c *Consumer) routeEnrichedEvent(enriched *model.EnrichedEvent) error {
 		if err := c.producer.SendMessage(c.topics.Alerts, enriched.RaceID, alert); err != nil {
 			return fmt.Errorf("failed to publish alert: %w", err)
 		}
+		metrics.EventsPublished.WithLabelValues(c.topics.Alerts).Inc()
+		metrics.AlertsGenerated.WithLabelValues(alert.AlertType).Inc()
 	}
 
 	return nil
