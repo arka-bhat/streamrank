@@ -137,14 +137,7 @@ func (p *Producer) sendToKafka(event *model.RaceEvent) error {
 
 // getTopicForEvent determines which Kafka topic to use
 func (p *Producer) getTopicForEvent(eventType model.EventType) string {
-	switch eventType {
-	case model.EventTypeLapComplete:
-		return "raw_lap_times"
-	case model.EventTypePitStop:
-		return "raw_pit_stops"
-	default:
-		return "raw_race_events"
-	}
+	return "raw_race_events"  // Send everything here
 }
 
 // Close gracefully shuts down the producer
